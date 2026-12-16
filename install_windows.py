@@ -106,11 +106,19 @@ def current_user(runner):
     return user
 
 
+def _end_task(task_name, runner):
+    """Stop a running task. /End fails when nothing is running; ignore that."""
+    runner([schtasks_exe(), '/End', '/TN', task_name], check=False)
+
+
 def create_logon_task(task_name, executable, arguments, workdir, runner=None, user=None):
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', task_name):
         raise SystemExit('Invalid task name')
     runner = runner or subprocess_runner
     user = user or current_user(runner)
+    query = runner([schtasks_exe(), '/Query', '/TN', task_name], check=False)
+    if query.returncode == 0:
+        _end_task(task_name, runner)
     xml = task_xml(user, executable, arguments, workdir)
     handle = tempfile.NamedTemporaryFile('w', encoding='utf-16', suffix='.xml', delete=False)
     try:
@@ -127,6 +135,7 @@ def create_logon_task(task_name, executable, arguments, workdir, runner=None, us
             os.unlink(handle.name)
         except OSError:
             pass
+    runner([schtasks_exe(), '/Run', '/TN', task_name], check=True)
 
 
 def delete_logon_task(task_name, runner=None):
@@ -136,6 +145,7 @@ def delete_logon_task(task_name, runner=None):
     query = runner([schtasks_exe(), '/Query', '/TN', task_name], check=False)
     if query.returncode != 0:
         return False
+    _end_task(task_name, runner)
     runner([schtasks_exe(), '/Delete', '/TN', task_name, '/F'], check=True)
     return True
 
@@ -190,7 +200,8 @@ def main(argv=None, runner=None):
             raise SystemExit(_windows_only())
         removed = delete_logon_task(name, runner)
         if removed:
-            _say('로그인 작업을 지웠어요.', 'Removed the logon task.')
+            _say('로그인 작업을 지우고, 켜져 있던 브릿지도 껐어요.',
+                 'Removed the logon task and stopped the bridge if it was running.')
         else:
             _say('로그인 작업이 이미 없어요.', 'The logon task is already gone.')
         print(name)
@@ -216,11 +227,13 @@ def main(argv=None, runner=None):
             shutil.copy2(source, target)
     launcher = dest / ('start_bridge.pyw' if not args.instance else 'start_bridge' + suffix + '.pyw')
     bridge = dest / 'local_bridge.py'
-    launcher.write_text(_launcher_source(bridge, config, log_dir), encoding='utf-8', newline='\n')
+    with open(launcher, 'w', encoding='utf-8', newline='\n') as handle:
+        handle.write(_launcher_source(bridge, config, log_dir))
     executable = pythonw_executable()
     create_logon_task(name, str(executable), '"' + str(launcher) + '"', str(home),
                       runner=runner)
-    _say('로그인할 때 브릿지를 켜도록 등록했어요.', 'Installed a logon task for this Windows user.')
+    _say('지금 브릿지를 켰고, 다음 로그인 때도 켜져요.',
+         'The bridge is running now and starts again at the next logon.')
     print(name)
     print(str(log_dir))
     print(str(dest / 'terminal_chat.py') + ' --config ' + str(config))

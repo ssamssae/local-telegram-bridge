@@ -193,9 +193,17 @@ class LocalModels:
     def lms(self, profile, *args, timeout=180):
         binary = os.path.expanduser(profile.get('lms_bin', 'lms'))
         binary = shutil.which(binary) or binary
+        kwargs = {
+            'capture_output': True,
+            'text': True,
+            'encoding': 'utf-8',
+            'errors': 'replace',
+            'timeout': timeout,
+        }
+        if os.name == 'nt':
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
         try:
-            result = subprocess.run([binary, *args], capture_output=True, text=True,
-                                    timeout=timeout)
+            result = subprocess.run([binary, *args], **kwargs)
         except (OSError, subprocess.SubprocessError):
             raise BridgeError('LM Studio CLI unavailable or timed out') from None
         if result.returncode:

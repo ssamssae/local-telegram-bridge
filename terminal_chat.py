@@ -20,11 +20,12 @@ from session_store import SessionStore, SessionStoreError
 _windows_ctrl_handler = None
 
 
-def _install_ctrl_c_exit():
+def _install_ctrl_c_exit(previous_console):
     """Leave immediately when the console delivers Ctrl+C.
 
     A Windows console read does not wake up for a generated Ctrl+C event.
     Handling the event here still stops the process, including a real keypress.
+    os._exit skips the normal cleanup, so the previous code page is restored here.
     """
     if os.name != 'nt':
         return
@@ -43,6 +44,7 @@ def _install_ctrl_c_exit():
             sys.stdout.flush()
         except (OSError, ValueError):
             pass
+        restore_console(previous_console)
         os._exit(0)
 
     _windows_ctrl_handler = routine(handle)
@@ -153,7 +155,7 @@ def main():
         previous_signal = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, signal.default_int_handler)
     previous_console = configure_console()
-    _install_ctrl_c_exit()
+    _install_ctrl_c_exit(previous_console)
     try:
         _main()
     finally:

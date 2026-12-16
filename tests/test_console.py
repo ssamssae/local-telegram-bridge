@@ -207,6 +207,30 @@ class ConsoleTests(unittest.TestCase):
             self.assertIsNotNone(proc.poll())
             self.assertEqual([], _matching_processes(token))
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows console')
+    def test_ctrl_c_restores_the_console_code_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = 'ltbtest' + uuid.uuid4().hex[:12]
+            config = _config(Path(directory), token)
+            result = Path(directory) / 'codepage.txt'
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()),
+                 '--code-page-roundtrip', str(config), str(result)],
+                creationflags=subprocess.CREATE_NEW_CONSOLE)
+            try:
+                proc.wait(25)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                if proc.poll() is None:
+                    subprocess.run(
+                        ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                        capture_output=True, text=True, errors='replace', timeout=20)
+                    proc.wait(5)
+            detail = result.read_text(encoding='utf-8') if result.is_file() else ''
+            self.assertEqual(0, proc.returncode, detail)
+            self.assertEqual([], _matching_processes(token))
+
 
 def _visible_window(pid):
     import ctypes
@@ -249,8 +273,95 @@ def _send_ctrl_c(pid):
     sys.exit(0)
 
 
+def _code_page_roundtrip(config, result_path):
+    """Share one console with terminal_chat and compare the code page around Ctrl+C."""
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    # Ignoring Ctrl+C is inherited by children. Enable it only after spawn.
+    page = 0
+    for candidate in (949, 437):
+        kernel.SetConsoleCP(candidate)
+        kernel.SetConsoleOutputCP(candidate)
+        if kernel.GetConsoleCP() == candidate and kernel.GetConsoleOutputCP() == candidate:
+            page = candidate
+            break
+    status = 'set-code-page-failed'
+    code = 5
+    proc = None
+    stage = 'init'
+    try:
+        if not page:
+            return
+        stage = 'spawn'
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / 'terminal_chat.py'), '--config', config])
+        stage = 'wait-switch'
+        deadline = time.monotonic() + 8
+        switched = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                status = 'child-exited-early-' + str(proc.returncode)
+                break
+            if kernel.GetConsoleOutputCP() == 65001:
+                switched = True
+                break
+            time.sleep(0.05)
+        if not switched:
+            if status == 'set-code-page-failed':
+                status = 'did-not-switch'
+            return
+        stage = 'before-ctrl-c'
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            status = 'child-exited-before-ctrl-c-' + str(proc.returncode)
+            return
+        stage = 'generate'
+        kernel.SetConsoleCtrlHandler(None, True)
+        if not kernel.GenerateConsoleCtrlEvent(0, 0):
+            status = 'generate-failed'
+            return
+        stage = 'wait-child'
+        try:
+            proc.wait(8)
+        except KeyboardInterrupt:
+            try:
+                proc.wait(8)
+            except KeyboardInterrupt:
+                pass
+        stage = 'read-back'
+        deadline = time.monotonic() + 2
+        after_in = int(kernel.GetConsoleCP())
+        after_out = int(kernel.GetConsoleOutputCP())
+        while time.monotonic() < deadline and (after_in != page or after_out != page):
+            time.sleep(0.05)
+            after_in = int(kernel.GetConsoleCP())
+            after_out = int(kernel.GetConsoleOutputCP())
+        child = proc.poll()
+        status = 'before=%s after_in=%s after_out=%s child=%s' % (
+            page, after_in, after_out, child)
+        if after_in == page and after_out == page and child == 0:
+            code = 0
+        else:
+            code = 6
+    except BaseException as error:
+        status = stage + ' ' + type(error).__name__ + ' ' + str(error)
+        code = 7
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(5)
+            except KeyboardInterrupt:
+                pass
+        with open(result_path, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(status + '\n')
+    sys.exit(code)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 3 and sys.argv[1] == '--send-ctrl-c':
         _send_ctrl_c(sys.argv[2])
+    elif len(sys.argv) >= 4 and sys.argv[1] == '--code-page-roundtrip':
+        _code_page_roundtrip(sys.argv[2], sys.argv[3])
     else:
         unittest.main()

@@ -372,6 +372,34 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn('two words', rows[0])
         self.assertEqual(rows[-1], 'ok')
 
+    def test_lms_returns_utf8_text_without_a_windows_console(self):
+        script = Path(self.tmp.name) / 'fake_lms.py'
+        script.write_text(
+            'import sys\n'
+            'sys.stdout.buffer.write("가나다".encode("utf-8") + bytes([255]) + b"\\n")\n',
+            encoding='utf-8')
+        seen = {}
+        real_run = lb.subprocess.run
+
+        def spy(command, **kwargs):
+            seen['encoding'] = kwargs.get('encoding')
+            seen['errors'] = kwargs.get('errors')
+            seen['creationflags'] = kwargs.get('creationflags')
+            return real_run(command, **kwargs)
+
+        with patch.object(lb.subprocess, 'run', side_effect=spy):
+            text = lb.LocalModels(self.config).lms(
+                {'lms_bin': lb.sys.executable}, str(script), timeout=15)
+        self.assertIsInstance(text, str)
+        self.assertIn('가나다', text)
+        self.assertIn('\ufffd', text)
+        self.assertEqual('utf-8', seen['encoding'])
+        self.assertEqual('replace', seen['errors'])
+        if os.name == 'nt':
+            self.assertEqual(lb.subprocess.CREATE_NO_WINDOW, seen['creationflags'])
+        else:
+            self.assertIsNone(seen['creationflags'])
+
 
 if __name__ == '__main__':
     unittest.main()

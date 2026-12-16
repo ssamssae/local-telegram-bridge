@@ -63,7 +63,7 @@ Install Python 3.9 or newer from python.org and use that `python` command. No ad
 python install_windows.py --config %USERPROFILE%\.config\local-telegram-bridge\config.json
 ```
 
-The installer copies the bridge under `%USERPROFILE%\.local\share\local-telegram-bridge\` and registers a Task Scheduler logon task for the current user. The task runs `pythonw`, so no console window opens. Its name is `LocalTelegramBridge`. Logs are under `%LOCALAPPDATA%\local-telegram-bridge\logs\`. Re-run the installer after updating the source. Remove the task with:
+The installer copies the bridge under `%USERPROFILE%\.local\share\local-telegram-bridge\` and registers a Task Scheduler logon task for the current user. The task runs `pythonw`, so no console window opens. Installing starts the bridge immediately, and the same task starts it again at the next logon. Its name is `LocalTelegramBridge`. Logs are under `%LOCALAPPDATA%\local-telegram-bridge\logs\`. Re-run the installer after updating the source. `--uninstall` removes the task and stops the bridge if it is running:
 
 ```bat
 python install_windows.py --uninstall
