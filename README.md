@@ -2,7 +2,7 @@
 
 Chat with **Ollama and LM Studio models running on your own computer** from a private Telegram bot or an interactive terminal.
 Both clients share the same per-model queue, conversation, `/clear`, and durable event journal.
-Python 3.9+ and the standard library are enough. macOS and Linux are supported; the included service installer is for macOS.
+Python 3.9+ and the standard library are enough. macOS, Linux, and Windows 10 or 11 are supported. Service installers are included for macOS and Windows.
 
 This is a text chat bridge. It calls model APIs directly and does not control terminal sessions, edit files, run model-generated shell commands, or provide an autonomous coding agent. The included terminal program is a client of the bridge queue; it does not call or load a model itself.
 
@@ -32,7 +32,7 @@ cd local-telegram-bridge
 1. Install Ollama and/or LM Studio, download a model that fits your hardware, and verify it responds locally. For LM Studio, open the app once so its `lms` CLI is available.
 2. Create a bot with Telegram's **@BotFather**, start a private chat with your bot, and obtain your own numeric Telegram user ID. The bridge accepts messages only when the private chat ID and sender ID both match `owner_id`.
 3. Copy `examples/config.example.json` (Ollama + LM Studio) or `examples/config.lmstudio.json` (two LM Studio models) to a private location outside this repository, for example `~/.config/local-telegram-bridge/config.json`. Set your `owner_id`, model identifiers, and profiles. Delete profiles you do not use. Configs that should share conversations must use the same `session_db` path.
-4. Supply the token through `TELEGRAM_BOT_TOKEN`, or add `"token_file": "~/.config/local-telegram-bridge/bot-token.txt"` to the private config. The token file may contain just the token or JSON with a `token` or `api_key` field. Keep private config and token files readable only by your account (`chmod 600`). Do not put tokens in shell command arguments or commit them to Git.
+4. Supply the token through `TELEGRAM_BOT_TOKEN`, or add `"token_file": "~/.config/local-telegram-bridge/bot-token.txt"` to the private config. The token file may contain just the token or JSON with a `token` or `api_key` field. On macOS and Linux, keep private config and token files readable only by your account (`chmod 600`). On Windows, keep them inside your user profile so they inherit that folder's default permissions. If a token file is outside your user profile, the bridge prints a warning and does not change permissions elsewhere. Do not put tokens in shell command arguments or commit them to Git.
 5. Stop any older process polling the same bot. Each bot must have one active poller. This bridge refuses to start if a webhook is configured and does not remove webhooks automatically.
 
 ```bash
@@ -54,6 +54,35 @@ The installer copies the bridge into `~/.local/share/local-telegram-bridge/` and
 ```bash
 launchctl bootout "gui/$(id -u)/com.local-telegram-bridge"
 ```
+
+## Windows
+
+Install Python 3.9 or newer from python.org and use that `python` command. No administrator account is required. Keep the private config and token file inside your user profile.
+
+```bat
+python install_windows.py --config %USERPROFILE%\.config\local-telegram-bridge\config.json
+```
+
+The installer copies the bridge under `%USERPROFILE%\.local\share\local-telegram-bridge\` and registers a Task Scheduler logon task for the current user. The task runs `pythonw`, so no console window opens. Its name is `LocalTelegramBridge`. Logs are under `%LOCALAPPDATA%\local-telegram-bridge\logs\`. Re-run the installer after updating the source. Remove the task with:
+
+```bat
+python install_windows.py --uninstall
+```
+
+A second bot uses the same `--instance` name as on macOS:
+
+```bat
+python install_windows.py --config %USERPROFILE%\.config\local-telegram-bridge\qwen.json --instance qwen
+python install_windows.py --uninstall --instance qwen
+```
+
+The second task is `LocalTelegramBridge-qwen` and logs under `%LOCALAPPDATA%\local-telegram-bridge-qwen\logs\`. Open the shared conversation from a terminal with:
+
+```bat
+python terminal_chat.py --config %USERPROFILE%\.config\local-telegram-bridge\config.json --profile 20b
+```
+
+The terminal uses UTF-8. Press Ctrl+C or type `/exit` to leave. Closing it stops that process; it does not start a microphone or audio capture.
 
 ## Commands
 
@@ -83,7 +112,7 @@ The installed copies are under `~/.local/share/local-telegram-bridge/`. `--check
 
 ## Shared session contract
 
-- SQLite is the source of truth for the per-profile request inbox, active transcript, append-only event journal, and pending Telegram outbox. The database is mode `0600`; newly created state and worker-lock directories are mode `0700`.
+- SQLite is the source of truth for the per-profile request inbox, active transcript, append-only event journal, and pending Telegram outbox. On macOS and Linux the database is mode `0600`, and newly created state and worker-lock directories are mode `0700`. On Windows those files stay in the user profile and keep that folder's default permissions.
 - The bridge holds a non-blocking worker lock for every profile it serves. A fixed bot holds only its fixed profile; the optional multi-profile bridge holds all configured profiles. A second bridge cannot process the same profile.
 - Telegram updates and terminal submissions receive stable source keys. Repeated Telegram updates and concurrent duplicate submissions create one request. Different inputs are processed in database order.
 - A model answer and its user/assistant transcript pair, event, and Telegram outbox rows commit in one transaction. Failed inference records an error event but does not append the question to active model history.
@@ -147,6 +176,8 @@ The bridge detects a non-empty legacy JSON history with an empty shared profile 
 python3 -m unittest discover -s tests -v
 ```
 
+On Windows, run `python -m unittest discover -s tests -v`. PTY checks run only on macOS and Linux.
+
 Tests cover inference-lock coordination, owner-only access, model separation, shared terminal/Telegram sessions, restart recovery, concurrent duplicate submissions, failed delivery, failed inference, input-buffer redisplay, UTF-16 message boundaries, and credential-safe diagnostics. They use fake model and Telegram endpoints and never send real messages.
 
 ## 한국어 안내
@@ -166,4 +197,4 @@ Tests cover inference-lock coordination, owner-only access, model separation, sh
 
 MIT. Model weights and third-party applications retain their own licenses.
 
-Failure recovery checks: [response recovery verification](docs/feature-map.md).
+Failure recovery, Windows lock, installer, and console checks: [feature map](docs/feature-map.md).

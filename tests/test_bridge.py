@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -115,7 +116,8 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(a.is_alive() or b.is_alive())
         self.assertTrue(second_entered.is_set())
         self.assertEqual(['Simulated backend failure'], errors)
-        self.assertEqual(0o600, Path(self.config['inference_lock_file']).stat().st_mode & 0o777)
+        if os.name == 'posix':
+            self.assertEqual(0o600, Path(self.config['inference_lock_file']).stat().st_mode & 0o777)
 
     def test_model_command_sends_buttons_without_switching_or_loading(self):
         self.submit(1, '/model')
@@ -310,7 +312,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_state_file_is_private(self):
         self.submit(1, '/status')
-        self.assertEqual(0o600, Path(self.config['state_file']).stat().st_mode & 0o777)
+        self.assertTrue(Path(self.config['state_file']).is_file())
+        if os.name == 'posix':
+            self.assertEqual(0o600, Path(self.config['state_file']).stat().st_mode & 0o777)
 
     def test_bot_command_suffix(self):
         self.submit(1, '/qwen@example_bot')

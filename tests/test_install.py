@@ -29,11 +29,11 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(b'existing service', original.read_bytes())
             plist = plistlib.loads((agents / 'com.local-telegram-bridge-qwen.plist').read_bytes())
             self.assertEqual('com.local-telegram-bridge-qwen', plist['Label'])
-            self.assertIn('local-telegram-bridge-qwen/', plist['StandardOutPath'])
+            normalized = plist['StandardOutPath'].replace('\\', '/')
+            self.assertIn('local-telegram-bridge-qwen/', normalized)
             self.assertEqual(str(config.resolve()), plist['ProgramArguments'][-1])
             self.assertTrue(run.call_args_list[0].args[0][-1].endswith('/com.local-telegram-bridge-qwen'))
-            for name in ('local_bridge.py', 'session_store.py', 'terminal_chat.py',
-                         'migrate_history.py'):
+            for name in installer.RUNTIME_FILES:
                 self.assertTrue((home / '.local/share/local-telegram-bridge' / name).exists())
 
     def test_invalid_instance_cannot_escape_service_directory(self):

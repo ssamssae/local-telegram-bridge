@@ -27,7 +27,7 @@ def validate_rows(value, source):
 
 
 def read_telegram_state(path, profiles):
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding='utf-8'))
     histories = data.get('histories', {})
     if not isinstance(histories, dict):
         raise BridgeError(str(path) + ': histories must be an object')
@@ -45,7 +45,7 @@ def parse_terminal(value, profiles):
         raise BridgeError('--terminal-history must be PROFILE=PATH for a configured profile')
     path = Path(raw_path).expanduser().resolve()
     return {'profile': profile, 'kind': 'terminal', 'name': path.name,
-            'rows': validate_rows(json.loads(path.read_text()), str(path))}
+            'rows': validate_rows(json.loads(path.read_text(encoding='utf-8')), str(path))}
 
 
 def select_active(profile, candidates, prefer):

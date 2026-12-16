@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 
+from file_lock import RUNTIME_FILES
 from local_bridge import read_config
 
 
@@ -32,8 +33,7 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     source_dir = Path(__file__).resolve().parent
     bridge_target = dest / 'local_bridge.py'
-    for name in ('local_bridge.py', 'session_store.py', 'terminal_chat.py',
-                 'migrate_history.py'):
+    for name in RUNTIME_FILES:
         source = source_dir / name
         target = dest / name
         if source != target:
@@ -51,7 +51,7 @@ def main():
              'StandardErrorPath': str(logs / 'bridge.err')}
     plist.write_bytes(plistlib.dumps(value))
     plist.chmod(0o600)
-    domain = 'gui/' + str(os.getuid())
+    domain = 'gui/' + str(os.getuid() if hasattr(os, 'getuid') else 0)
     subprocess.run(['/bin/launchctl', 'bootout', domain + '/' + label], capture_output=True)
     subprocess.run(['/bin/launchctl', 'bootstrap', domain, str(plist)], check=True)
     print('Installed ' + str(plist))
