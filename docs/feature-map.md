@@ -1,6 +1,6 @@
 # Response recovery verification
 
-T-260926-017, Athena, 2026-09-26 KST.
+2026-09-26 KST.
 
 - Prerequisites: Python 3, temporary state/SQLite files and mocked local model and Telegram transports.
 - Entry: `python3 -m unittest discover -s tests -q`.
