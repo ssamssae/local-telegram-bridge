@@ -107,6 +107,9 @@ class InstallWindowsTests(unittest.TestCase):
             text = launcher.read_text(encoding='utf-8')
             self.assertIn('local_bridge.py', text)
             self.assertIn(json.dumps(str(config.resolve())), text)
+            self.assertIn('while True:', text)
+            self.assertIn('time.sleep(10)', text)
+            self.assertIn('SystemExit', text)
             self.assertFalse(Path(create[create.index('/XML') + 1]).exists())
 
     def test_fake_uninstall_deletes_only_the_named_task(self):
@@ -153,6 +156,79 @@ class InstallWindowsTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error:
                 installer.main()
         self.assertEqual(2, error.exception.code)
+
+    def test_launcher_retries_system_exit_until_the_third_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'started.txt'
+            counter = root / 'count.txt'
+            bridge = root / 'fake_bridge.py'
+            _write_lf(bridge, '\n'.join([
+                'import sys',
+                'import time',
+                'from pathlib import Path',
+                'counter = Path(' + json.dumps(str(counter)) + ')',
+                'marker = Path(' + json.dumps(str(marker)) + ')',
+                'count = int(counter.read_text(encoding="utf-8")) + 1 if counter.is_file() else 1',
+                'counter.write_text(str(count), encoding="utf-8")',
+                'if count < 3:',
+                '    sys.exit(1)',
+                'marker.write_text("up", encoding="utf-8")',
+                'time.sleep(60)',
+                '',
+            ]))
+            log_dir = root / 'logs'
+            config = root / 'config.json'
+            config.write_text('{}', encoding='utf-8')
+            launcher = root / 'start_bridge.pyw'
+            _write_lf(launcher, installer._launcher_source(
+                bridge, config, log_dir, retry_seconds=0.2))
+            proc = subprocess.Popen(
+                [sys.executable, str(launcher)], cwd=str(root),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                self.assertTrue(_wait_file(marker, 10), _process_detail(proc, log_dir))
+                self.assertIsNone(proc.poll(), 'launcher exited after the third start')
+                self.assertEqual('3', counter.read_text(encoding='utf-8').strip())
+            finally:
+                _stop_process(proc)
+
+    def test_launcher_writes_only_the_exception_type_and_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'started.txt'
+            counter = root / 'count.txt'
+            secret = 'secret-detail-not-for-the-log'
+            bridge = root / 'fake_bridge.py'
+            _write_lf(bridge, '\n'.join([
+                'import time',
+                'from pathlib import Path',
+                'counter = Path(' + json.dumps(str(counter)) + ')',
+                'marker = Path(' + json.dumps(str(marker)) + ')',
+                'count = int(counter.read_text(encoding="utf-8")) + 1 if counter.is_file() else 1',
+                'counter.write_text(str(count), encoding="utf-8")',
+                'if count < 2:',
+                '    raise RuntimeError(' + json.dumps(secret) + ')',
+                'marker.write_text("up", encoding="utf-8")',
+                'time.sleep(60)',
+                '',
+            ]))
+            log_dir = root / 'logs'
+            config = root / 'config.json'
+            config.write_text('{}', encoding='utf-8')
+            launcher = root / 'start_bridge.pyw'
+            _write_lf(launcher, installer._launcher_source(
+                bridge, config, log_dir, retry_seconds=0.2))
+            proc = subprocess.Popen(
+                [sys.executable, str(launcher)], cwd=str(root),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                self.assertTrue(_wait_file(marker, 10), _process_detail(proc, log_dir))
+                err = (log_dir / 'bridge.err').read_text(encoding='utf-8')
+                self.assertIn('RuntimeError', err)
+                self.assertNotIn(secret, err)
+            finally:
+                _stop_process(proc)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows Task Scheduler')
     def test_real_logon_task_is_created_and_deleted(self):
@@ -207,6 +283,139 @@ class InstallWindowsTests(unittest.TestCase):
                     subprocess.run(
                         ['taskkill', '/PID', str(leftover), '/T', '/F'],
                         capture_output=True, text=True, errors='replace', timeout=20)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows Task Scheduler')
+    def test_reinstall_replaces_the_running_bridge_and_uninstall_stops_it(self):
+        name = 'LocalTelegramBridge-test-' + uuid.uuid4().hex[:8]
+        token = 'ltbretry' + uuid.uuid4().hex[:12]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'file_lock.py').write_bytes((ROOT / 'file_lock.py').read_bytes())
+            lock_path = root / 'bridge.lock'
+            ready = root / 'ready.txt'
+            bridge = root / 'fake_bridge.py'
+            _write_lf(bridge, '\n'.join([
+                'import os',
+                'import sys',
+                'import time',
+                'from pathlib import Path',
+                'from file_lock import exclusive_lock',
+                'lock_path = Path(' + json.dumps(str(lock_path)) + ')',
+                'ready = Path(' + json.dumps(str(ready)) + ')',
+                'try:',
+                '    holder = exclusive_lock(lock_path, blocking=False)',
+                '    holder.__enter__()',
+                'except BlockingIOError:',
+                '    sys.exit(1)',
+                'ready.write_text(str(os.getpid()), encoding="utf-8")',
+                'try:',
+                '    time.sleep(180)',
+                'finally:',
+                '    holder.__exit__(None, None, None)',
+                '',
+            ]))
+            log_dir = root / 'logs'
+            config = root / 'config.json'
+            config.write_text('{}', encoding='utf-8')
+            launcher = root / (token + '.pyw')
+            _write_lf(launcher, installer._launcher_source(
+                bridge, config, log_dir, retry_seconds=1))
+            try:
+                installer.create_logon_task(
+                    name, str(installer.pythonw_executable()),
+                    '"' + str(launcher) + '"', str(root))
+                first = _wait_pythonw(token, 20)
+                self.assertTrue(first, 'launcher pythonw did not start')
+                self.assertEqual([first], _pythonw_pids(token))
+                self.assertTrue(_wait_ready(ready, first, 15), 'bridge did not take the lock')
+                deadline = time.monotonic() + 20
+                installer.create_logon_task(
+                    name, str(installer.pythonw_executable()),
+                    '"' + str(launcher) + '"', str(root))
+                replaced = _wait_replaced(token, ready, first, deadline)
+                found = _pythonw_pids(token)
+                self.assertEqual(1, len(found), 'expected one pythonw, saw %s' % found)
+                self.assertNotEqual(first, found[0])
+                self.assertEqual(found[0], replaced)
+                self.assertTrue(installer.delete_logon_task(name))
+                self.assertTrue(_wait_pythonw_count(token, 0, 15), 'pythonw remained after uninstall')
+                gone = subprocess.run(
+                    [installer.schtasks_exe(), '/Query', '/TN', name],
+                    capture_output=True, text=True, errors='replace', timeout=30)
+                self.assertNotEqual(0, gone.returncode)
+            finally:
+                try:
+                    installer.delete_logon_task(name)
+                except (SystemExit, OSError):
+                    pass
+                for leftover in _pythonw_pids(token):
+                    subprocess.run(
+                        ['taskkill', '/PID', str(leftover), '/T', '/F'],
+                        capture_output=True, text=True, errors='replace', timeout=20)
+
+
+def _write_lf(path, text):
+    with open(path, 'w', encoding='utf-8', newline='\n') as handle:
+        handle.write(text)
+
+
+def _wait_file(path, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file() and path.stat().st_size > 0:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _stop_process(proc):
+    if proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if proc.stderr is not None:
+        proc.stderr.close()
+
+
+def _process_detail(proc, log_dir):
+    err_path = log_dir / 'bridge.err'
+    err = err_path.read_text(encoding='utf-8', errors='replace') if err_path.is_file() else ''
+    out = ''
+    if proc.poll() is not None and proc.stderr is not None:
+        out = proc.stderr.read().decode(errors='replace')
+    return 'exit=%s stderr=%s bridge.err=%s' % (proc.poll(), out, err)
+
+
+def _wait_ready(path, pid, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file() and path.read_text(encoding='utf-8').strip() == str(pid):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _wait_replaced(token, ready, old_pid, deadline):
+    while time.monotonic() < deadline:
+        found = _pythonw_pids(token)
+        if len(found) == 1 and found[0] != old_pid and ready.is_file():
+            if ready.read_text(encoding='utf-8').strip() == str(found[0]):
+                return found[0]
+        time.sleep(0.4)
+    return None
+
+
+def _wait_pythonw_count(token, expected, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(_pythonw_pids(token)) == expected:
+            return True
+        time.sleep(0.3)
+    return False
 
 
 def _pythonw_pids(token):

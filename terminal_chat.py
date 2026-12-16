@@ -51,6 +51,32 @@ def _install_ctrl_c_exit(previous_console):
     kernel.SetConsoleCtrlHandler(_windows_ctrl_handler, True)
 
 
+def _enable_virtual_terminal_output():
+    """Let ESC[2K erase a line. A pipe or a failed call leaves the mode alone."""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel.GetStdHandle.restype = wintypes.HANDLE
+        kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetConsoleMode.restype = wintypes.BOOL
+        kernel.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.SetConsoleMode.restype = wintypes.BOOL
+        # STD_OUTPUT_HANDLE is -11. DWORD is unsigned.
+        handle = kernel.GetStdHandle(0xFFFFFFF5)
+        if not handle:
+            return
+        mode = wintypes.DWORD()
+        if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+            return
+        kernel.SetConsoleMode(handle, mode.value | 0x4)
+    except (AttributeError, OSError, ValueError):
+        return
+
+
 def configure_console():
     """Use UTF-8 for Korean input and output on a Windows console."""
     if os.name != 'nt':
@@ -72,6 +98,7 @@ def configure_console():
             reconfigure(encoding='utf-8', errors='replace')
         except (OSError, ValueError):
             pass
+    _enable_virtual_terminal_output()
     return previous
 
 

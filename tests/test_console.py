@@ -231,6 +231,28 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(0, proc.returncode, detail)
             self.assertEqual([], _matching_processes(token))
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows console')
+    def test_configure_console_enables_virtual_terminal_processing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / ('ltbvt' + uuid.uuid4().hex[:12] + '.txt')
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()),
+                 '--virtual-terminal', str(result)],
+                creationflags=subprocess.CREATE_NEW_CONSOLE)
+            try:
+                proc.wait(20)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                if proc.poll() is None:
+                    subprocess.run(
+                        ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                        capture_output=True, text=True, errors='replace', timeout=20)
+                    proc.wait(5)
+            detail = result.read_text(encoding='utf-8') if result.is_file() else ''
+            self.assertEqual(0, proc.returncode, detail)
+            self.assertEqual([], _matching_processes(result.name))
+
 
 def _visible_window(pid):
     import ctypes
@@ -358,10 +380,55 @@ def _code_page_roundtrip(config, result_path):
     sys.exit(code)
 
 
+def _virtual_terminal(result_path):
+    """Turn virtual-terminal processing off, then require configure_console to turn it on."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetConsoleMode.restype = wintypes.BOOL
+    kernel.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.SetConsoleMode.restype = wintypes.BOOL
+    handle = kernel.GetStdHandle(0xFFFFFFF5)
+    mode = wintypes.DWORD()
+    status = 'no-console'
+    code = 4
+    try:
+        if not handle or not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+            status = 'get-mode-failed'
+            return
+        if not kernel.SetConsoleMode(handle, mode.value & ~0x4):
+            status = 'clear-failed'
+            return
+        if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+            status = 'reget-failed'
+            return
+        if mode.value & 0x4:
+            status = 'bit-still-on'
+            return
+        terminal_chat.configure_console()
+        if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+            status = 'get-after-failed'
+            return
+        status = 'mode=%s' % mode.value
+        code = 0 if mode.value & 0x4 else 5
+    except BaseException as error:
+        status = type(error).__name__
+        code = 7
+    finally:
+        with open(result_path, 'w', encoding='utf-8', newline='\n') as handle_file:
+            handle_file.write(status + '\n')
+    sys.exit(code)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 3 and sys.argv[1] == '--send-ctrl-c':
         _send_ctrl_c(sys.argv[2])
     elif len(sys.argv) >= 4 and sys.argv[1] == '--code-page-roundtrip':
         _code_page_roundtrip(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) >= 3 and sys.argv[1] == '--virtual-terminal':
+        _virtual_terminal(sys.argv[2])
     else:
         unittest.main()

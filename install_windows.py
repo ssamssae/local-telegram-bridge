@@ -150,25 +150,53 @@ def delete_logon_task(task_name, runner=None):
     return True
 
 
-def _launcher_source(bridge, config, log_dir):
+def _retry_literal(retry_seconds):
+    delay = float(retry_seconds)
+    if delay < 0 or delay != delay or delay == float('inf'):
+        delay = 10.0
+    text = ('%.6f' % delay).rstrip('0').rstrip('.')
+    return text or '0'
+
+
+def _launcher_source(bridge, config, log_dir, retry_seconds=10):
+    """Build a pythonw launcher that starts the bridge again after a failure.
+
+    SystemExit and a normal return are not logged. Any other exception writes
+    only its type name to bridge.err. Each exit waits, then runs the bridge
+    again, matching the macOS KeepAlive throttle. The wait is short in tests.
+    """
     home_bin = str(Path.home() / '.lmstudio' / 'bin')
+    delay = _retry_literal(retry_seconds)
     return '\n'.join([
         'import os',
         'import runpy',
         'import sys',
+        'import time',
         'from pathlib import Path',
         'bridge = Path(' + json.dumps(str(bridge)) + ')',
         'sys.path.insert(0, str(bridge.parent))',
         'log_dir = Path(' + json.dumps(str(log_dir)) + ')',
         'log_dir.mkdir(parents=True, exist_ok=True)',
         'sys.stdout = open(log_dir / "bridge.log", "a", encoding="utf-8", buffering=1)',
-        'sys.stderr = open(log_dir / "bridge.err", "a", encoding="utf-8", buffering=1)',
+        'err = open(log_dir / "bridge.err", "a", encoding="utf-8", buffering=1)',
+        'sys.stderr = err',
         'extra = ' + json.dumps(home_bin),
         'os.environ["PATH"] = extra + os.pathsep + os.environ.get("PATH", "")',
         'os.environ["PYTHONUNBUFFERED"] = "1"',
         'os.environ["PYTHONIOENCODING"] = "utf-8"',
         'sys.argv = [str(bridge), "--config", ' + json.dumps(str(config)) + ']',
-        'runpy.run_path(str(bridge), run_name="__main__")',
+        'while True:',
+        '    try:',
+        '        runpy.run_path(str(bridge), run_name="__main__")',
+        '    except SystemExit:',
+        '        pass',
+        '    except Exception as error:',
+        '        try:',
+        '            err.write(type(error).__name__ + "\\n")',
+        '            err.flush()',
+        '        except Exception:',
+        '            pass',
+        '    time.sleep(' + delay + ')',
         '',
     ])
 
