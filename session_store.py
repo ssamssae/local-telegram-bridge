@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import time
+
+from file_lock import exclusive_lock, restrict_owner
 
 
 SCHEMA_VERSION = 1
@@ -27,10 +28,10 @@ class SessionStore:
         parent_existed = self.path.parent.exists()
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         if not parent_existed:
-            self.path.parent.chmod(0o700)
+            restrict_owner(self.path.parent, 0o700)
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600)
         os.close(fd)
-        self.path.chmod(0o600)
+        restrict_owner(self.path, 0o600)
         self._initialize()
 
     def _connect(self):
@@ -39,7 +40,7 @@ class SessionStore:
         db.execute('PRAGMA busy_timeout = 30000')
         db.execute('PRAGMA foreign_keys = ON')
         if self.path.exists():
-            self.path.chmod(0o600)
+            restrict_owner(self.path, 0o600)
         return db
 
     @contextmanager
@@ -133,16 +134,13 @@ class SessionStore:
         """Hold the unique processor lease for one profile until the context exits."""
         lock_dir = self.path.parent / (self.path.name + '.workers')
         lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_dir.chmod(0o700)
+        restrict_owner(lock_dir, 0o700)
         safe = hashlib.sha256(profile.encode()).hexdigest()[:20]
-        fd = os.open(lock_dir / (safe + '.lock'), os.O_WRONLY | os.O_CREAT, 0o600)
-        with os.fdopen(fd, 'w') as lock:
-            os.fchmod(lock.fileno(), 0o600)
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionStoreError('Another bridge already processes profile ' + profile) from None
-            yield
+        try:
+            with exclusive_lock(lock_dir / (safe + '.lock'), blocking=False):
+                yield
+        except BlockingIOError:
+            raise SessionStoreError('Another bridge already processes profile ' + profile) from None
 
     def enqueue(self, profile, source, source_key, kind, content):
         now = time.time()

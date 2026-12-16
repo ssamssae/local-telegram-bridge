@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -115,7 +116,8 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(a.is_alive() or b.is_alive())
         self.assertTrue(second_entered.is_set())
         self.assertEqual(['Simulated backend failure'], errors)
-        self.assertEqual(0o600, Path(self.config['inference_lock_file']).stat().st_mode & 0o777)
+        if os.name == 'posix':
+            self.assertEqual(0o600, Path(self.config['inference_lock_file']).stat().st_mode & 0o777)
 
     def test_model_command_sends_buttons_without_switching_or_loading(self):
         self.submit(1, '/model')
@@ -310,7 +312,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_state_file_is_private(self):
         self.submit(1, '/status')
-        self.assertEqual(0o600, Path(self.config['state_file']).stat().st_mode & 0o777)
+        self.assertTrue(Path(self.config['state_file']).is_file())
+        if os.name == 'posix':
+            self.assertEqual(0o600, Path(self.config['state_file']).stat().st_mode & 0o777)
 
     def test_bot_command_suffix(self):
         self.submit(1, '/qwen@example_bot')
@@ -367,6 +371,34 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(rows[0].startswith('[Terminal]\n'))
         self.assertNotIn('two words', rows[0])
         self.assertEqual(rows[-1], 'ok')
+
+    def test_lms_returns_utf8_text_without_a_windows_console(self):
+        script = Path(self.tmp.name) / 'fake_lms.py'
+        script.write_text(
+            'import sys\n'
+            'sys.stdout.buffer.write("가나다".encode("utf-8") + bytes([255]) + b"\\n")\n',
+            encoding='utf-8')
+        seen = {}
+        real_run = lb.subprocess.run
+
+        def spy(command, **kwargs):
+            seen['encoding'] = kwargs.get('encoding')
+            seen['errors'] = kwargs.get('errors')
+            seen['creationflags'] = kwargs.get('creationflags')
+            return real_run(command, **kwargs)
+
+        with patch.object(lb.subprocess, 'run', side_effect=spy):
+            text = lb.LocalModels(self.config).lms(
+                {'lms_bin': lb.sys.executable}, str(script), timeout=15)
+        self.assertIsInstance(text, str)
+        self.assertIn('가나다', text)
+        self.assertIn('\ufffd', text)
+        self.assertEqual('utf-8', seen['encoding'])
+        self.assertEqual('replace', seen['errors'])
+        if os.name == 'nt':
+            self.assertEqual(lb.subprocess.CREATE_NO_WINDOW, seen['creationflags'])
+        else:
+            self.assertIsNone(seen['creationflags'])
 
 
 if __name__ == '__main__':

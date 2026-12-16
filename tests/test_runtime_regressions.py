@@ -1,14 +1,14 @@
-import fcntl
 import json
 import os
 from pathlib import Path
-import pty
 import select
 import signal
-import struct
 import sys
+try:
+    import pty
+except ImportError:
+    pty = None
 import tempfile
-import termios
 import threading
 import time
 import unittest
@@ -146,7 +146,12 @@ class RuntimeRegressionTests(unittest.TestCase):
             thread.join(2)
         self.assertFalse(thread.is_alive())
 
+    @unittest.skipUnless(pty is not None and hasattr(pty, 'fork'),
+                         'macOS and Linux pty')
     def test_real_pty_displays_incoming_chat_and_preserves_korean_input(self):
+        import fcntl
+        import struct
+        import termios
         config_path = Path(self.tmp.name) / 'config.json'
         config_path.write_text(json.dumps(self.config))
         script = Path(lb.__file__).with_name('terminal_chat.py')

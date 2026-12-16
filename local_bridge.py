@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import copy
 from contextlib import contextmanager, ExitStack
-import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from file_lock import atomic_replace, exclusive_lock, private_fd, warn_token_location
 from session_store import SessionStore, SessionStoreError
 
 
@@ -33,12 +33,7 @@ def inference_lock(path):
     if not path:
         yield
         return
-    target = Path(path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o600)
-    with os.fdopen(fd, 'w') as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_lock(path, blocking=True):
         yield
 
 
@@ -46,14 +41,22 @@ def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + '.tmp')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
-        stream.write('\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    tmp.replace(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        private_fd(fd)
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    atomic_replace(tmp, path)
 
 
 def json_request(url, payload=None, timeout=30, headers=None):
@@ -112,7 +115,7 @@ def split_message(text, limit=3800):
 
 
 def read_config(path):
-    config = json.loads(Path(path).expanduser().read_text())
+    config = json.loads(Path(path).expanduser().read_text(encoding='utf-8'))
     if not isinstance(config.get('owner_id'), int) or config['owner_id'] <= 0:
         raise BridgeError('Set a positive integer owner_id in the private config')
     profiles = config.get('profiles', {})
@@ -158,7 +161,9 @@ def bot_commands(config):
 def read_token(config):
     token = os.environ.get(config.get('token_env', 'TELEGRAM_BOT_TOKEN'), '').strip()
     if not token and config.get('token_file'):
-        raw = Path(config['token_file']).expanduser().read_text().strip()
+        token_path = Path(config['token_file']).expanduser()
+        warn_token_location(token_path)
+        raw = token_path.read_text(encoding='utf-8').strip()
         if raw.startswith('{'):
             data = json.loads(raw)
             token = data.get('token') or data.get('api_key') or ''
@@ -188,9 +193,17 @@ class LocalModels:
     def lms(self, profile, *args, timeout=180):
         binary = os.path.expanduser(profile.get('lms_bin', 'lms'))
         binary = shutil.which(binary) or binary
+        kwargs = {
+            'capture_output': True,
+            'text': True,
+            'encoding': 'utf-8',
+            'errors': 'replace',
+            'timeout': timeout,
+        }
+        if os.name == 'nt':
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
         try:
-            result = subprocess.run([binary, *args], capture_output=True, text=True,
-                                    timeout=timeout)
+            result = subprocess.run([binary, *args], **kwargs)
         except (OSError, subprocess.SubprocessError):
             raise BridgeError('LM Studio CLI unavailable or timed out') from None
         if result.returncode:
@@ -313,7 +326,7 @@ class Bridge:
         self.bridge_id = bridge_id or hashlib.sha256(
             str(self.state_path.resolve()).encode()).hexdigest()[:20]
         if self.state_path.exists():
-            self.state = json.loads(self.state_path.read_text())
+            self.state = json.loads(self.state_path.read_text(encoding='utf-8'))
         else:
             self.state = {'offset': 0, 'histories': {}, 'outbox': []}
         self.state.setdefault('selected', config['default_profile'])
@@ -552,21 +565,20 @@ def main():
     lock_dir = Path.home() / '.local/state/local-telegram-bridge/locks'
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / (hashlib.sha256(token.encode()).hexdigest()[:20] + '.lock')
-    with lock_path.open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise BridgeError('Another bridge process already uses this bot') from None
-        if telegram.call('getWebhookInfo').get('url'):
-            raise BridgeError('This bot has a webhook; remove it deliberately before long polling')
-        print('Local Telegram bridge started: @' + identity['username'], flush=True)
-        bridge = Bridge(config, telegram, LocalModels(config),
-                        bridge_id=hashlib.sha256(token.encode()).hexdigest()[:20])
-        with ExitStack() as workers:
-            for profile in bridge.profiles:
-                workers.enter_context(bridge.store.worker_lock(profile))
-            bridge.store.recover(bridge.profiles)
-            bridge.run()
+    try:
+        with exclusive_lock(lock_path, blocking=False):
+            if telegram.call('getWebhookInfo').get('url'):
+                raise BridgeError('This bot has a webhook; remove it deliberately before long polling')
+            print('Local Telegram bridge started: @' + identity['username'], flush=True)
+            bridge = Bridge(config, telegram, LocalModels(config),
+                            bridge_id=hashlib.sha256(token.encode()).hexdigest()[:20])
+            with ExitStack() as workers:
+                for profile in bridge.profiles:
+                    workers.enter_context(bridge.store.worker_lock(profile))
+                bridge.store.recover(bridge.profiles)
+                bridge.run()
+    except BlockingIOError:
+        raise BridgeError('Another bridge process already uses this bot') from None
 
 
 if __name__ == '__main__':

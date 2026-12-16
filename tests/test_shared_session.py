@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
@@ -132,6 +133,9 @@ class SharedSessionTests(unittest.TestCase):
         self.assertEqual('20b', self.bridge.store.claim(['20b'])['profile'])
 
     def test_session_database_is_private(self):
+        self.assertTrue(Path(self.config['session_db']).is_file())
+        if os.name != 'posix':
+            return
         self.assertEqual(0o600, Path(self.config['session_db']).stat().st_mode & 0o777)
         self.assertEqual(0o700, Path(self.config['session_db']).parent.stat().st_mode & 0o777)
 

@@ -6,8 +6,11 @@ import os
 from contextlib import redirect_stdout
 from pathlib import Path
 import plistlib
-import pty
 import select
+try:
+    import pty
+except ImportError:
+    pty = None
 import subprocess
 import sys
 import tempfile
@@ -53,6 +56,8 @@ class Models:
 
 
 class SharedChatAcceptanceTests(unittest.TestCase):
+    @unittest.skipUnless(pty is not None and hasattr(pty, 'openpty'),
+                         'macOS and Linux pty')
     def test_pty_keeps_partial_input_while_telegram_turn_arrives(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
