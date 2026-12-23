@@ -174,13 +174,25 @@ def read_token(config):
     return token
 
 
+# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
+# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
+# two methods accept the option; captions of photos and files have no link preview.
+LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
+
+
+def without_link_preview(method, params):
+    if method not in LINK_PREVIEW_METHODS:
+        return params
+    return {**params, "link_preview_options": {"is_disabled": True}}
+
+
 class Telegram:
     def __init__(self, token):
         self.token = token
 
     def call(self, method, **payload):
         data = json_request('https://api.telegram.org/bot' + self.token + '/' + method,
-                            payload, timeout=40)
+                            without_link_preview(method, payload), timeout=40)
         if not data.get('ok'):
             raise BridgeError('Telegram rejected ' + method)
         return data.get('result')
