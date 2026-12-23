@@ -1,5 +1,7 @@
 # Local Telegram Bridge
 
+> **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
+
 Chat with **Ollama and LM Studio models running on your own computer** from a private Telegram bot or an interactive terminal.
 Both clients share the same per-model queue, conversation, `/clear`, and durable event journal.
 Python 3.9+ and the standard library are enough. macOS, Linux, and Windows 10 or 11 are supported. Service installers are included for macOS and Windows.
