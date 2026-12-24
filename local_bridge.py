@@ -6,6 +6,7 @@ import argparse
 import copy
 from contextlib import contextmanager, ExitStack
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,14 @@ __version__ = '0.4.0'
 
 class BridgeError(Exception):
     """A diagnostic that is safe to print without exposing credentials or prompts."""
+
+
+class Refused(BridgeError):
+    """An HTTP error answer. The body is kept for a closer look and is never printed."""
+
+    def __init__(self, code, body=b''):
+        super().__init__('HTTP ' + str(code))
+        self.body = body
 
 
 @contextmanager
@@ -73,10 +82,27 @@ def json_request(url, payload=None, timeout=30, headers=None):
                 raise BridgeError('Invalid response: expected a JSON object')
             return result
     except urllib.error.HTTPError as error:
-        raise BridgeError('HTTP ' + str(error.code)) from None
-    except (OSError, ValueError):
+        try:
+            body = error.read(65536)
+        except (OSError, ValueError, http.client.HTTPException):
+            body = b''
+        raise Refused(error.code, body) from None
+    except (OSError, ValueError, http.client.HTTPException):
         # urllib exception strings can contain the full Telegram token-bearing URL.
+        # http.client raises its own error when a reply stops before its end.
         raise BridgeError('Connection failed or invalid JSON response') from None
+
+
+def says_too_long(body):
+    """Whether a model server's error body says the text does not fit in the model's context."""
+    try:
+        error = json.loads(body.decode('utf-8'))['error']
+    except (UnicodeError, ValueError, KeyError, TypeError):
+        return False
+    # Ollama sends a sentence, LM Studio a sentence or an object with a message.
+    text = error.get('message') if isinstance(error, dict) else error
+    return isinstance(text, str) and any(
+        words in text.lower() for words in ('context length', 'context size', 'context window'))
 
 
 def mask_secrets(text):
@@ -148,6 +174,8 @@ def read_config(path):
         raise BridgeError('session_db and state_file must use different paths')
     config.setdefault('history_turns', 6)
     config.setdefault('max_tokens', 1024)
+    if 'file_chars' in config and not (type(config['file_chars']) is int and config['file_chars'] > 0):
+        raise BridgeError('file_chars must be a positive whole number')
     config.setdefault('unload_other_profiles', False)
     return config
 
@@ -211,12 +239,17 @@ class Telegram:
         url = self.API + '/file/bot' + self.token + '/' + urllib.parse.quote(path)
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
-                return response.read(limit + 1)
+                data = response.read(limit + 1)
+                promised = response.headers.get('Content-Length') or ''
         except urllib.error.HTTPError as error:
             raise BridgeError('File download failed: HTTP ' + str(error.code)) from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             # urllib exception strings can contain the token-bearing URL.
             raise BridgeError('File download failed') from None
+        # A connection that closes early gives fewer bytes without an error; that is not the file.
+        if promised.isdecimal() and len(data) < min(int(promised), limit + 1):
+            raise BridgeError('File download stopped early')
+        return data
 
 
 def lmstudio_vision(data, names):
@@ -347,11 +380,12 @@ class LocalModels:
                 return seen
         return None
 
-    def chat(self, name, messages):
+    def chat(self, name, messages, whole=False):
+        """whole: the request carries an attachment, so the server must read all of it or refuse."""
         with inference_lock(self.config.get('inference_lock_file')):
-            return self._chat(name, messages)
+            return self._chat(name, messages, whole)
 
-    def _chat(self, name, messages):
+    def _chat(self, name, messages, whole=False):
         profile = self.config['profiles'][name]
         if self.config['unload_other_profiles']:
             for other_name, other in self.config['profiles'].items():
@@ -367,19 +401,30 @@ class LocalModels:
                     attachments.EYES_UNKNOWN_TEXT if seen is None else attachments.BLIND_TEXT)
             messages = provider_messages(profile['provider'], messages)
         if profile['provider'] == 'lmstudio':
-            data = json_request(url + '/v1/chat/completions', {
+            path, payload = '/v1/chat/completions', {
                 'model': profile['model'], 'messages': messages, 'stream': False,
-                'max_tokens': self.config['max_tokens'], 'temperature': 0.2}, timeout=300)
+                'max_tokens': self.config['max_tokens'], 'temperature': 0.2}
+        else:
+            path, payload = '/api/chat', {
+                'model': profile['model'], 'messages': messages, 'stream': False,
+                'keep_alive': str(profile.get('ttl_seconds', 60)) + 's',
+                'options': {'num_ctx': profile.get('context_length', 4096),
+                            'num_predict': self.config['max_tokens'], 'temperature': 0.2}}
+            if whole:
+                # Without this Ollama drops what does not fit, without a word, and answers anyway.
+                payload['truncate'] = False
+        try:
+            data = json_request(url + path, payload, timeout=300)
+        except Refused as refused:
+            if says_too_long(refused.body):
+                raise attachments.MediaNotice(attachments.TOO_LONG_TEXT) from None
+            raise
+        if profile['provider'] == 'lmstudio':
             choices = data.get('choices') or []
             if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
                 raise BridgeError('Invalid model response')
             message = choices[0].get('message') if choices else {}
         else:
-            data = json_request(url + '/api/chat', {
-                'model': profile['model'], 'messages': messages, 'stream': False,
-                'keep_alive': str(profile.get('ttl_seconds', 60)) + 's',
-                'options': {'num_ctx': profile.get('context_length', 4096),
-                            'num_predict': self.config['max_tokens'], 'temperature': 0.2}}, timeout=300)
             message = data.get('message')
         if not isinstance(message, dict):
             raise BridgeError('Invalid model response')
@@ -536,10 +581,12 @@ class Bridge:
                     # "Typing" covers the download and the voice transcription as well as the answer.
                     with Typing(self.telegram, self.config['owner_id']):
                         if item:
-                            turn = self.read_attachment(item)
+                            turn = self.read_attachment(item, selected, prompt)
                             messages[-1] = turn.message()
                             stored, shown = dict(request, content=turn.memo), turn.shown
-                        answer = self.models.chat(selected, messages)
+                            answer = self.models.chat(selected, messages, whole=True)
+                        else:
+                            answer = self.models.chat(selected, messages)
                 else:
                     answer = self.models.chat(selected, messages)
                 reply = '[' + label + ']\n' + (shown(answer) if shown else answer)
@@ -559,15 +606,19 @@ class Bridge:
         self.save()
         return True
 
-    def read_attachment(self, item):
+    def read_attachment(self, item, selected, system):
         limit, too_big = attachments.download_limit(item)
         if item['size'] > limit:
             raise attachments.MediaNotice(too_big)
         data = self.telegram.fetch(item['file_id'], limit)
         if len(data) > limit:
             raise attachments.MediaNotice(too_big)
-        return attachments.read(item, data, self.config.get('file_chars', attachments.FILE_CHARS),
-                                self.transcriber)
+        chars = self.config.get('file_chars')
+        if chars is None:  # not set: what this model's context leaves beside the answer
+            said = len(system) + len(item['caption'] or attachments.ASK_FILE) + len(item['name'])
+            chars = attachments.file_room(self.config['profiles'][selected].get('context_length', 4096),
+                                          self.config['max_tokens'], said)
+        return attachments.read(item, data, chars, self.transcriber)
 
     def handle(self, update):
         update_id = update.get('update_id')

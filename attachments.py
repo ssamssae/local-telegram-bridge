@@ -18,7 +18,8 @@ import tempfile
 
 MAX_DOWNLOAD = 20 * 1024 * 1024  # Telegram does not hand bots anything larger
 MAX_TEXT_BYTES = 512 * 1024
-FILE_CHARS = 6000  # characters of one text file placed in the prompt (config: file_chars)
+SPARE_TOKENS = 256  # kept free for the chat template and for characters that cost more than one token
+LEAST_FILE_CHARS = 200
 SHOWN = ('image/jpeg', 'image/png', 'image/webp')  # picture types the model servers read
 VOICE_MEMO = 1000  # characters of a voice message kept in the conversation
 HEARD_SHOWN = 300
@@ -30,6 +31,8 @@ UNSUPPORTED_TEXT = ('텍스트, 사진, 글 파일(txt·md·csv·코드), 음성
 TOO_BIG_TEXT = '20MB가 넘는 파일은 받을 수 없습니다. 줄이거나 나눠서 보내주세요.'
 BIG_TEXT_FILE_TEXT = ('글 파일은 %dKB까지만 읽습니다. 필요한 부분만 잘라서 보내주세요.'
                       % (MAX_TEXT_BYTES // 1024))
+BIG_UNKNOWN_FILE_TEXT = ('%dKB가 넘는 파일은 읽지 않습니다. 글 파일(txt·md·csv·json·코드)이면 필요한 부분만 '
+                         '잘라서 보내주세요. 글 파일이 아니면 읽지 못합니다.' % (MAX_TEXT_BYTES // 1024))
 EMPTY_FILE_TEXT = '파일이 비어 있습니다.'
 PDF_TEXT = 'PDF는 읽지 못합니다. 글을 복사해서 붙여 넣거나 txt로 저장해서 보내주세요.'
 NOT_TEXT_TEXT = ('글로 된 파일(txt·md·csv·json·코드)만 읽을 수 있습니다. '
@@ -41,6 +44,8 @@ EYES_UNKNOWN_TEXT = ('이 모델이 사진을 보는지 모델 서버가 알려 
                      'Ollama나 LM Studio를 새 버전으로 올리거나, 사진을 보는 모델이면 설정의 '
                      '해당 profile에 "vision": true 를 넣어주세요.')
 CUT_TEXT = '※ %s파일이 길어서 앞의 %s자만 읽었습니다. 전체는 %s자입니다.'
+TOO_LONG_TEXT = ('글이 길어서 이 모델이 한 번에 읽지 못합니다. 더 짧게 나눠서 보내거나 '
+                 '/clear로 새 대화를 시작한 뒤 다시 보내주세요.')
 HEARD_TEXT = '들은 말: 「%s」'
 ASK_PHOTO = '이 사진에 무엇이 있는지 알려 주세요.'
 ASK_FILE = '이 파일의 내용을 짧게 정리해 주세요.'
@@ -64,6 +69,25 @@ INSTALL_ELSEWHERE = 'sudo apt install ffmpeg pipx && pipx install openai-whisper
 
 _IMAGE_SUFFIXES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif')
 _SOUND_SUFFIXES = ('.oga', '.ogg', '.opus', '.mp3', '.m4a', '.wav', '.flac', '.aac')
+# A file's name decides first: Telegram labels a TypeScript file (.ts) as video.
+_TEXT_SUFFIXES = (
+    '.txt', '.md', '.markdown', '.rst', '.csv', '.tsv', '.log', '.json', '.jsonl', '.xml', '.yaml',
+    '.yml', '.toml', '.ini', '.cfg', '.conf', '.html', '.htm', '.css', '.js', '.jsx', '.ts', '.tsx',
+    '.py', '.rb', '.go', '.rs', '.java', '.kt', '.swift', '.dart', '.c', '.h', '.cpp', '.hpp', '.cs',
+    '.php', '.lua', '.sql', '.sh', '.bat', '.ps1', '.tex', '.srt', '.vtt')
+_OTHER_SUFFIXES = _SOUND_SUFFIXES + (
+    '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.hwp', '.hwpx', '.odt', '.ods', '.odp',
+    '.epub', '.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.jar', '.apk', '.ipa',
+    '.dmg', '.iso', '.exe', '.msi', '.dll', '.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.m4v',
+    '.psd', '.ttf', '.otf', '.woff', '.woff2', '.sqlite', '.db')
+_OTHER_TYPES = (
+    'audio/', 'video/', 'font/', 'application/zip', 'application/x-zip', 'application/gzip',
+    'application/x-gzip', 'application/x-7z', 'application/x-rar', 'application/vnd.rar',
+    'application/x-tar', 'application/x-bzip', 'application/x-xz', 'application/java-archive',
+    'application/msword', 'application/vnd.ms-', 'application/vnd.openxmlformats',
+    'application/vnd.oasis.opendocument', 'application/x-hwp', 'application/haansoft',
+    'application/vnd.hancom', 'application/epub', 'application/vnd.android.package-archive',
+    'application/x-msdownload', 'application/x-apple-diskimage', 'application/x-iso9660')
 _BOMS = ((codecs.BOM_UTF8, 'utf-8-sig'), (codecs.BOM_UTF16_LE, 'utf-16'),
          (codecs.BOM_UTF16_BE, 'utf-16'))
 # Control characters that never appear in text. Tab, line breaks, form feed and ESC do.
@@ -135,11 +159,44 @@ def _expects_picture(item):
             or _suffix(item['name']) in _IMAGE_SUFFIXES)
 
 
+def _sort(item):
+    """'text', 'pdf' or 'other' when the file's name or type says so, else ''."""
+    suffix, mime = _suffix(item['name']), item['mime'].lower()
+    if suffix == '.pdf':
+        return 'pdf'
+    if suffix in _OTHER_SUFFIXES:
+        return 'other'
+    if suffix in _TEXT_SUFFIXES or mime.startswith('text/'):
+        return 'text'
+    if mime == 'application/pdf':
+        return 'pdf'
+    return 'other' if mime.startswith(_OTHER_TYPES) else ''
+
+
 def download_limit(item):
-    """Largest size worth downloading, and the notice for anything above it."""
-    if item['kind'] == 'file' and not _expects_picture(item):
-        return MAX_TEXT_BYTES, BIG_TEXT_FILE_TEXT
-    return MAX_DOWNLOAD, TOO_BIG_TEXT
+    """Largest size worth downloading, and the notice for anything above it.
+
+    A file whose name or type shows that it is not text stops here, whatever its size.
+    """
+    if item['kind'] != 'file' or _expects_picture(item):
+        return MAX_DOWNLOAD, TOO_BIG_TEXT
+    sort = _sort(item)
+    if sort in ('pdf', 'other'):
+        raise MediaNotice(PDF_TEXT if sort == 'pdf' else NOT_TEXT_TEXT)
+    return MAX_TEXT_BYTES, BIG_TEXT_FILE_TEXT if sort == 'text' else BIG_UNKNOWN_FILE_TEXT
+
+
+def file_room(context_length, max_tokens, said):
+    """Characters of one text file that fit in the model's context beside the answer.
+
+    A character is counted as a token. Digits cost that much in small models and Korean costs about
+    two thirds of it, so the file, the system prompt and the question (said, in characters) fit.
+    """
+    try:
+        room = int(context_length) - int(max_tokens)
+    except (TypeError, ValueError):
+        room = 0
+    return max(LEAST_FILE_CHARS, room - said - SPARE_TOKENS)
 
 
 def _tag(item):
@@ -189,7 +246,7 @@ def text_of(data):
     raise MediaNotice(NOT_TEXT_TEXT)
 
 
-def read(item, data, file_chars=FILE_CHARS, transcriber=None):
+def read(item, data, file_chars, transcriber=None):
     """Turn the downloaded bytes of one described attachment into a Turn."""
     if not data:
         raise MediaNotice(EMPTY_FILE_TEXT)
@@ -207,8 +264,8 @@ def read(item, data, file_chars=FILE_CHARS, transcriber=None):
         words = caption or ASK_PHOTO
         return Turn(words, words + '\n\n' + PHOTO_MEMO,
                     images=[(kind, base64.b64encode(data).decode('ascii'))])
-    if len(data) > MAX_TEXT_BYTES:
-        raise MediaNotice(BIG_TEXT_FILE_TEXT)
+    if len(data) > MAX_TEXT_BYTES:  # only a file that was expected to be a picture is this large here
+        raise MediaNotice(PHOTO_FORMAT_TEXT if _expects_picture(item) else BIG_TEXT_FILE_TEXT)
     text, notes = text_of(data), []
     file_chars = max(1, int(file_chars))
     if len(text) > file_chars:
