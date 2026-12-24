@@ -2,11 +2,21 @@
 
 > **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
 
+## What's new in 0.4.0
+
+- **Photos** go to the model as pictures (Ollama `images`, LM Studio `image_url`). A model that cannot see pictures gets no request; you get a notice instead.
+- **Text files** (txt, md, csv, json, source code) are placed in the question. Other files, and files that are too large, get a notice.
+- **Voice messages** are written down on your computer by `whisper-cli` or `whisper` if one is installed, then sent as text. If none is installed, the bot tells you what to install.
+- The "typing" indicator now also covers the download and the voice transcription, and stops with the answer.
+- `python3 local_bridge.py --version` prints the version.
+
+**This is the last feature update.** New features from now on go into the unified edition ([unified-bridge](https://github.com/ssamssae/unified-bridge)).
+
 Chat with **Ollama and LM Studio models running on your own computer** from a private Telegram bot or an interactive terminal.
 Both clients share the same per-model queue, conversation, `/clear`, and durable event journal.
 Python 3.9+ and the standard library are enough. macOS, Linux, and Windows 10 or 11 are supported. Service installers are included for macOS and Windows.
 
-This is a text chat bridge. It calls model APIs directly and does not control terminal sessions, edit files, run model-generated shell commands, or provide an autonomous coding agent. The included terminal program is a client of the bridge queue; it does not call or load a model itself.
+This is a chat bridge for text, photos, text files, and voice messages. It calls model APIs directly and does not control terminal sessions, edit files, run model-generated shell commands, or provide an autonomous coding agent. The included terminal program is a client of the bridge queue; it does not call or load a model itself.
 
 ## How it works
 
@@ -134,7 +144,25 @@ Without `fixed_profile`, one bot can select between the configured models:
 | `/status` | Show the selected model and saved conversation length |
 | `/help` | List the configured profiles and commands |
 
-Tap a model button, then send your question. Each model retains its own conversation when switching. Configured profile names also remain available as shortcuts (for example `/qwen` and `/20b`). The old `/new` command explains the rename without clearing history. Replies include the model label so you can tell which model answered. Photos, voice messages, and documents are not supported in this version.
+Tap a model button, then send your question. Each model retains its own conversation when switching. Configured profile names also remain available as shortcuts (for example `/qwen` and `/20b`). The old `/new` command explains the rename without clearing history. Replies include the model label so you can tell which model answered.
+
+## Photos, files, and voice
+
+Send one attachment per message, with or without a caption. The caption is the question; without one the bridge asks the model to describe the photo or summarize the file. Only the Telegram bot can send attachments; the terminal client stays text-only and shows a short placeholder such as `[사진을 보냈다]` for them.
+
+| You send | What the bridge does |
+| --- | --- |
+| Photo, or a JPG/PNG/WebP sent as a file | Asks the model server whether the model sees pictures (Ollama `/api/show` capabilities, LM Studio model list). If yes, the picture goes into the request. If no, or if the server does not say, nothing is sent to the model and you get a notice. |
+| Text file (UTF-8, UTF-16 with a BOM, or CP949) | Up to 512 KB is downloaded and the first `file_chars` characters (default 6000) are placed in the question. If the file was cut, the reply says so. |
+| Voice or audio message | Converted with `ffmpeg` (or `afconvert` on macOS) and written down with `whisper-cli` plus a `ggml-*.bin` model in `~/.local/share/whisper/`, or with the Python `whisper` command. The reply starts with what was heard. |
+| PDF, Office files, archives, GIF/HEIC, stickers, video | A notice. Nothing is sent to the model. |
+
+- Telegram lets bots download at most 20 MB per file. Larger files get a notice without a download.
+- If the server does not report whether a model sees pictures, set `"vision": true` (or `false`) in that profile. The setting overrides the server.
+- Raise `file_chars` in the config only together with the profile's `context_length`; a long file can push earlier turns out of the model's context.
+- Voice tools are never installed for you. macOS: `brew install whisper-cpp ffmpeg` and download a `ggml` model. Linux: `sudo apt install ffmpeg pipx && pipx install openai-whisper`. Windows: install ffmpeg and run `pip install openai-whisper`. The Python `whisper` command downloads its `small` model the first time it runs.
+- The conversation keeps only a short note for an attachment (the caption plus `[사진을 보냈다]` or `[파일: name]`, or the first 1000 characters of what was heard). Picture bytes and file bodies are not stored in the session database. Voice is converted in a private temporary folder that is deleted afterwards.
+- A message that was not accepted is not added to the conversation, and the next message works as usual.
 
 ## Models and memory
 
@@ -180,11 +208,21 @@ python3 -m unittest discover -s tests -v
 
 On Windows, run `python -m unittest discover -s tests -v`. PTY checks run only on macOS and Linux.
 
-Tests cover inference-lock coordination, owner-only access, model separation, shared terminal/Telegram sessions, restart recovery, concurrent duplicate submissions, failed delivery, failed inference, input-buffer redisplay, UTF-16 message boundaries, and credential-safe diagnostics. They use fake model and Telegram endpoints and never send real messages.
+Tests cover photos, text files, voice messages and the typing indicator against a fake Telegram server and a fake model server on `127.0.0.1`, as well as inference-lock coordination, owner-only access, model separation, shared terminal/Telegram sessions, restart recovery, concurrent duplicate submissions, failed delivery, failed inference, input-buffer redisplay, UTF-16 message boundaries, and credential-safe diagnostics. They use fake model and Telegram endpoints and never send real messages.
 
 ## 한국어 안내
 
 텔레그램에서 로컬 Ollama·LM Studio 모델과 대화하는 브릿지입니다. `/model`을 보내고 버튼으로 모델을 선택하세요. `/clear`는 현재 모델의 새 대화를 시작합니다. 모델 연산은 컴퓨터에서 하지만 메시지는 텔레그램을 거칩니다. 컴퓨터와 브릿지가 실행 중이어야 답할 수 있습니다.
+
+**0.4.0 에서 바뀐 점**
+
+- 사진을 보내면 모델에 그림으로 넘깁니다. 그림을 못 보는 모델이면 모델에 보내지 않고 안내를 보냅니다. 서버가 알려 주지 않으면 설정의 해당 profile에 `"vision": true`를 넣으세요.
+- 글 파일(txt·md·csv·json·코드)은 내용을 질문에 붙입니다. 512KB까지 받고 앞의 6000자(`file_chars`)를 넣습니다. PDF·문서·압축 파일과 20MB가 넘는 파일은 안내만 보냅니다.
+- 음성 메시지는 컴퓨터에 `whisper-cli`나 `whisper`와 `ffmpeg`가 있으면 글로 바꿔 보냅니다. 없으면 설치할 것을 안내합니다. 대신 설치하지 않습니다.
+- 「입력 중」 표시가 파일 내려받기와 음성 받아쓰기 동안에도 이어지고, 답과 함께 멈춥니다.
+- `python3 local_bridge.py --version`으로 버전을 봅니다.
+
+**마지막 기능 업데이트입니다. 앞으로의 새 기능은 통합판([unified-bridge](https://github.com/ssamssae/unified-bridge))에 들어갑니다.**
 
 공개 저장소에는 코드와 예시만 넣으세요. 봇 토큰·실제 사용자 ID·대화 기록은 개인 설정 폴더에 보관합니다. 모델 종류와 이름은 설정에서 바꿀 수 있습니다. 두 모델 모두 LM Studio로 실행하려면 `examples/config.lmstudio.json`을 사용하세요.
 
@@ -199,4 +237,4 @@ Tests cover inference-lock coordination, owner-only access, model separation, sh
 
 MIT. Model weights and third-party applications retain their own licenses.
 
-Failure recovery, Windows lock, installer, and console checks: [feature map](docs/feature-map.md).
+Attachment, failure recovery, Windows lock, installer, and console checks: [feature map](docs/feature-map.md).

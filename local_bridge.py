@@ -19,8 +19,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import attachments
 from file_lock import atomic_replace, exclusive_lock, private_fd, warn_token_location
 from session_store import SessionStore, SessionStoreError
+
+__version__ = '0.4.0'
 
 
 class BridgeError(Exception):
@@ -187,15 +190,70 @@ def without_link_preview(method, params):
 
 
 class Telegram:
+    API = 'https://api.telegram.org'
+
     def __init__(self, token):
         self.token = token
 
     def call(self, method, **payload):
-        data = json_request('https://api.telegram.org/bot' + self.token + '/' + method,
+        data = json_request(self.API + '/bot' + self.token + '/' + method,
                             without_link_preview(method, payload), timeout=40)
         if not data.get('ok'):
             raise BridgeError('Telegram rejected ' + method)
         return data.get('result')
+
+    def fetch(self, file_id, limit):
+        """Bytes of a file the owner sent: at most limit + 1, so the caller can tell it is too big."""
+        info = self.call('getFile', file_id=file_id)
+        path = info.get('file_path') if isinstance(info, dict) else None
+        if not isinstance(path, str) or not path or '..' in path.split('/'):
+            raise BridgeError('Telegram did not return the file')
+        url = self.API + '/file/bot' + self.token + '/' + urllib.parse.quote(path)
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read(limit + 1)
+        except urllib.error.HTTPError as error:
+            raise BridgeError('File download failed: HTTP ' + str(error.code)) from None
+        except (OSError, ValueError):
+            # urllib exception strings can contain the token-bearing URL.
+            raise BridgeError('File download failed') from None
+
+
+def lmstudio_vision(data, names):
+    """Whether LM Studio lists one of these model names as seeing pictures. None if it does not say."""
+    rows = data.get('models', data.get('data'))
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        loaded = row.get('loaded_instances')
+        loaded = [item.get('id') for item in loaded if isinstance(item, dict)] if isinstance(loaded, list) else []
+        if not names.intersection(name for name in (row.get('key'), row.get('id'), *loaded)
+                                  if isinstance(name, str)):
+            continue
+        able = row.get('capabilities')
+        if isinstance(able, dict) and isinstance(able.get('vision'), bool):
+            return able['vision']
+        if row.get('type') in ('vlm', 'llm') and 'key' not in row:
+            return row['type'] == 'vlm'
+    return None
+
+
+def provider_messages(provider, messages):
+    """Put pictures into the shape each server reads. Text-only rows pass through unchanged."""
+    rows = []
+    for message in messages:
+        images = message.get('images')
+        if not images:
+            rows.append(message)
+        elif provider == 'ollama':
+            rows.append({'role': message['role'], 'content': message['content'],
+                         'images': [data for _, data in images]})
+        else:
+            rows.append({'role': message['role'], 'content': [
+                {'type': 'text', 'text': message['content']},
+                *({'type': 'image_url', 'image_url': {'url': 'data:%s;base64,%s' % (kind, data)}}
+                  for kind, data in images)]})
+    return rows
 
 
 class LocalModels:
@@ -271,6 +329,24 @@ class LocalModels:
                 return
             raise
 
+    def sees_images(self, profile):
+        """True or False from the profile's "vision" setting or the server. None if neither says."""
+        if isinstance(profile.get('vision'), bool):
+            return profile['vision']
+        url = profile['base_url'].rstrip('/')
+        if profile['provider'] == 'ollama':
+            able = json_request(url + '/api/show', {'model': profile['model']}, timeout=10).get('capabilities')
+            return 'vision' in able if isinstance(able, list) else None
+        names = {profile['model'], profile.get('load_model', profile['model'])}
+        for path in ('/api/v1/models', '/api/v0/models'):  # newer and older LM Studio
+            try:
+                seen = lmstudio_vision(json_request(url + path, timeout=10), names)
+            except BridgeError:
+                continue
+            if seen is not None:
+                return seen
+        return None
+
     def chat(self, name, messages):
         with inference_lock(self.config.get('inference_lock_file')):
             return self._chat(name, messages)
@@ -284,6 +360,13 @@ class LocalModels:
         url = profile['base_url'].rstrip('/')
         if profile['provider'] == 'lmstudio':
             self.ensure_lmstudio(profile)
+        if any(message.get('images') for message in messages):
+            seen = self.sees_images(profile)
+            if not seen:
+                raise attachments.MediaNotice(
+                    attachments.EYES_UNKNOWN_TEXT if seen is None else attachments.BLIND_TEXT)
+            messages = provider_messages(profile['provider'], messages)
+        if profile['provider'] == 'lmstudio':
             data = json_request(url + '/v1/chat/completions', {
                 'model': profile['model'], 'messages': messages, 'stream': False,
                 'max_tokens': self.config['max_tokens'], 'temperature': 0.2}, timeout=300)
@@ -307,6 +390,8 @@ class LocalModels:
 
 
 class Typing:
+    interval = 4  # seconds; Telegram shows one "typing" action for about 5
+
     def __init__(self, telegram, owner):
         self.telegram, self.owner = telegram, owner
         self.stop = threading.Event()
@@ -318,13 +403,15 @@ class Typing:
                     self.telegram.call('sendChatAction', chat_id=self.owner, action='typing')
                 except BridgeError:
                     pass
-                self.stop.wait(4)
+                self.stop.wait(self.interval)
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
         return self
 
     def __exit__(self, *args):
         self.stop.set()
+        # Let a request already on its way finish, so "typing" cannot show up after the answer.
+        self.thread.join(timeout=5)
 
 
 class Bridge:
@@ -333,6 +420,7 @@ class Bridge:
         self.state_path = Path(config['state_file']).expanduser()
         config.setdefault('session_db', str(self.state_path.parent / 'sessions.sqlite3'))
         self.store = store or SessionStore(config['session_db'])
+        self.transcriber = attachments.Transcriber()
         fixed = config.get('fixed_profile')
         self.profiles = [fixed] if fixed else list(config['profiles'])
         self.bridge_id = bridge_id or hashlib.sha256(
@@ -396,6 +484,7 @@ class Bridge:
         if not self.config.get('fixed_profile'):
             commands = '/model 모델 선택 · ' + commands
         rows += [commands,
+                 '사진, 글 파일, 음성 메시지도 보낼 수 있습니다.',
                  '모델 연산은 이 컴퓨터에서 실행합니다. 메시지는 Telegram을 거칩니다.']
         return '\n'.join(rows)
 
@@ -439,23 +528,46 @@ class Bridge:
                 '한국어로 명확하고 간결하게 답하세요. 파일 편집이나 명령 실행 도구는 없습니다.')
             messages = [{'role': 'system', 'content': prompt}] + history + [
                 {'role': 'user', 'content': request['content']}]
+            waiting = self.state.get('media', {})
+            item = waiting.get(request['source_key']) if request['source'] == 'telegram' else None
+            stored, shown = request, None
             try:
                 if request['source'] == 'telegram':
+                    # "Typing" covers the download and the voice transcription as well as the answer.
                     with Typing(self.telegram, self.config['owner_id']):
+                        if item:
+                            turn = self.read_attachment(item)
+                            messages[-1] = turn.message()
+                            stored, shown = dict(request, content=turn.memo), turn.shown
                         answer = self.models.chat(selected, messages)
                 else:
                     answer = self.models.chat(selected, messages)
-                reply = '[' + label + ']\n' + answer
-                self.store.complete_chat(request, answer, self.config['history_turns'],
+                reply = '[' + label + ']\n' + (shown(answer) if shown else answer)
+                self.store.complete_chat(stored, answer, self.config['history_turns'],
                                          self._request_deliveries(request, reply))
+            except attachments.MediaNotice as notice:
+                reply = str(notice) + '\n이번 메시지는 대화에 저장하지 않았습니다.'
+                self.store.fail(request, reply, self._request_deliveries(request, reply))
             except (BridgeError, subprocess.SubprocessError) as error:
                 safe = str(error) if isinstance(error, BridgeError) else 'Local application could not start'
                 reply = ('응답 실패: ' + safe +
                          '\n이번 질문은 대화에 저장하지 않았습니다. 다시 보내거나 /clear를 사용하세요.')
                 self.store.fail(request, reply, self._request_deliveries(request, reply))
+            if item:
+                waiting.pop(request['source_key'], None)
         self._sync_history_state()
         self.save()
         return True
+
+    def read_attachment(self, item):
+        limit, too_big = attachments.download_limit(item)
+        if item['size'] > limit:
+            raise attachments.MediaNotice(too_big)
+        data = self.telegram.fetch(item['file_id'], limit)
+        if len(data) > limit:
+            raise attachments.MediaNotice(too_big)
+        return attachments.read(item, data, self.config.get('file_chars', attachments.FILE_CHARS),
+                                self.transcriber)
 
     def handle(self, update):
         update_id = update.get('update_id')
@@ -503,8 +615,21 @@ class Bridge:
         markup = None
         command, _, argument = text.partition(' ')
         command = command.split('@', 1)[0].lower()
+        item = None if text else attachments.describe(message)
+        if item:
+            key = self.bridge_id + ':' + str(update_id)
+            following.setdefault('media', {})[key] = item
+            # The description must be on disk before the queue row exists: a restart processes the
+            # queue first, and the queue row itself only holds a short placeholder.
+            self.state['media'] = following['media']
+            self.save()
+            self.store.enqueue(selected, 'telegram', key, 'chat', attachments.placeholder(item))
+            self.state = following
+            self.save()
+            self.process_pending()
+            return
         if not text:
-            reply = '이 연결은 텍스트 채팅용입니다. 질문을 글로 보내주세요.'
+            reply = attachments.UNSUPPORTED_TEXT
         elif command in ('/start', '/help'):
             reply = self.help(selected)
         elif command == '/clear':
@@ -562,6 +687,7 @@ def main():
     parser.add_argument('--config', required=True, help='Private JSON configuration file')
     parser.add_argument('--check', action='store_true', help='Validate config and Telegram identity; do not poll')
     parser.add_argument('--register-commands', action='store_true', help='Update this bot’s command menu')
+    parser.add_argument('--version', action='version', version=__version__)
     args = parser.parse_args()
     config = read_config(args.config)
     token = read_token(config)

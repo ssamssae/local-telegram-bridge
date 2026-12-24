@@ -21,6 +21,7 @@ RUNTIME_FILES = (
     'terminal_chat.py',
     'migrate_history.py',
     'file_lock.py',
+    'attachments.py',
 )
 
 # Whole-file stand-in: msvcrt locks a byte range, and a one-byte lock would
